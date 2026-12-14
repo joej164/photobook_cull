@@ -17,14 +17,12 @@ separate output folder.
 2. Test on 100 photos and look at `report.html` (see [Test run](#1-test-run-100-photos)).
 3. Full run (about 40 min for ~4,300 photos). Keep the laptop plugged in and stop it from
    sleeping.
-4. Open the picker with last year's taste file (`--prior`, see [Pick photos](#3-pick-photos)),
-   tick photos day by day, then click **Copy picks to final folder**.
+4. Open the picker, tick photos day by day, then click **Copy picks to final folder**.
 5. Second round: turn on **Show only picked** and untick until you're near the ~100 the book
    needs. Copy again.
 6. Upload `Selected for Photobook` to Shutterfly.
 7. Afterwards, compare your picks against what the tool chose, and tighten the criteria for next
-   year (see [Tuning](#tuning)). Keep this year's output folder: its `taste.npy` is next
-   year's `--prior`.
+   year (see [Tuning](#tuning)). Commit `tastes\<year>.npz` so next year's picker can use it.
 
 ## Setup (once per machine)
 
@@ -81,10 +79,8 @@ To also copy every photo into the group folders (handy for browsing in File Expl
 ### 3. Pick photos
 
 ```
-venv\Scripts\python.exe pick.py "D:\Photobook 2027" --prior "D:\Photobook 2026\taste.npy"
+venv\Scripts\python.exe pick.py "D:\Photobook 2026"
 ```
-
-Leave out `--prior` if there's no earlier year (the first year, or a changed AI model).
 
 The page opens in your browser. It runs only on this computer, and nothing goes online. Keep the
 terminal open while you use it, and press Ctrl+C there when you're done.
@@ -98,16 +94,17 @@ terminal open while you use it, and press Ctrl+C there when you're done.
   Space to pick, and Esc to close.
 - **Show only picked:** filters both tabs to your picks. Use it for the second round, to
   narrow the picks down to what fits in the book.
-- **Probably skip (learns from your picks):** with `--prior`, this starts on the first day using
-  last year's taste, and switches to this year's picks once you have 20. Without it, once
-  you've picked at least 5 photos, the picker
+- **Probably skip (learns from your picks):** if `tastes\` has an earlier year, this starts on
+  the first day using that year's taste, and switches to this year's picks once you have 20.
+  Otherwise, once you've picked at least 5 photos, the picker
   learns what you pick versus what you pass over on the days you've reviewed (every day up to
   your latest pick, so work in date order). On later days, it moves the least likely 15% of
   each day's candidates to a "probably skip" group on the Not selected tab. Nothing is deleted:
   skim that group for misses. Change the % and click **Re-rank from my picks** as your picks
   grow; the page reloads with the new ranking. Days with fewer than ~7 candidates are left
   alone. It needs `embeddings.npy` from cull.py. Your taste is saved as `taste.npy` in the
-  output folder. In 2026, 15% hid about 250 of 2,168 candidates and about 5 of 194 picks.
+  output folder and as `tastes\<year>.npz` here, which is 512 numbers and no photos. Unticking
+  in the second round won't replace the yearly file with a smaller set. In 2026, 15% hid about 250 of 2,168 candidates and about 5 of 194 picks.
 - **Copy picks to final folder:** copies the picks into `<output>\Selected for Photobook` and
   writes the list to `picks.txt`. You can run it again after more picking; it only copies new
   picks. If you untick a photo after copying, its file stays in the folder and the page lists
@@ -133,7 +130,7 @@ report.html                visual report (duplicates are shown next to the frame
 results.csv                one row per photo: group, reason, date, scores, original path
 embeddings.npy             each photo's AI "fingerprint", in results.csv order (for ranking by likeness to your picks)
 picks.json / picks.txt     your picks (from pick.py)
-taste.npy                  what your picks look like (from pick.py); next year's --prior
+taste.npy                  what your picks look like (from pick.py; also kept in tastes\ here)
 Selected for Photobook\    the final copies to upload
 ```
 
@@ -177,8 +174,9 @@ aren't marked blurry.
 | `--copy` | off | Also copy every photo into the group folders. |
 | `--first` | (none) | Only process the first N photos of the year in date order (a realistic test chunk). |
 
-pick.py options: `--skip-pct` (default 15), the share of each day for "probably skip", and
-`--prior`, last year's `taste.npy`.
+pick.py options: `--skip-pct` (default 15), the share of each day for "probably skip";
+`--prior <file>` to rank with a specific taste file instead of the newest earlier year in
+`tastes\`; `--no-prior` to wait for this year's picks.
 
 To fix a specific kind of mistake, add a description to the right category in `CLASSES`. In 2026,
 a city view through a hotel window was read as "a photo of a screen". Adding "a city view through a
@@ -199,6 +197,7 @@ categories and thresholds are worth tightening for next year.
   510 documents/screens. 13 picks came from duplicates (the sharpest frame isn't always the best
   smile), so check bursts. Selfies and Portrait photos were picked at ~3× the Recents rate.
 - Changes for 2027 from that comparison: `--blur` 40 → 100 (26 more blurry, no picks lost),
-  `--things-max` 0.95 (11 object photos, no picks lost), and `--prior` with `taste.npy`.
+  `--things-max` 0.95 (11 object photos, no picks lost), and `tastes\2026.npz` (the taste of
+  the 211 first-round picks) so 2027 ranking starts on day one.
 - Tried and dropped: face detection plus a smile score (YuNet + FER+). It did not rank
   better than the CLIP-based taste, so it wasn't added.

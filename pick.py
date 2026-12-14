@@ -36,7 +36,17 @@ except ImportError:
     pass
 
 SELECTED = "Selected for Photobook"
-TASTE = "taste.npy"  # what your picks look like; give last year's to --prior
+TASTE = "taste.npy"  # what your picks look like (also saved per year in TASTES)
+TASTES = Path(__file__).resolve().parent / "tastes"  # <year>.npz; the newest earlier year is the prior
+
+
+def load_taste(path):
+    """A taste vector from taste.npy, or from tastes/<year>.npz (w = vector, n = picks behind it)."""
+    path = Path(path)
+    if path.suffix == ".npz":
+        with np.load(path) as z:
+            return z["w"].astype(np.float32).ravel(), int(z["n"])
+    return np.load(path).astype(np.float32).ravel(), 0
 OWN_MIN = 20  # with a prior, switch to this year's own picks once there are this many
 # (tested on 2026: last year's taste alone loses ~4 picks at 15%; ~40 own picks do better)
 TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
@@ -57,11 +67,18 @@ def load_rows(out):
 class App:
     def __init__(self, out, skip_pct=15, prior=None):
         self.out = out
-        self.prior = None
-        if prior:
-            w = np.load(prior).astype(np.float32).ravel()
-            self.prior = w / (np.linalg.norm(w) + 1e-9)
         self.rows = load_rows(out)
+        years = [r["date"][:4] for r in self.rows if r["date"][:4].isdigit()]
+        self.year = max(set(years), key=years.count) if years else None  # the run's main year
+        if prior == "auto":  # newest tastes/<year>.npy from before this run's year
+            older = sorted(f for f in TASTES.glob("*.npz") if self.year and f.stem.isdigit()
+                           and f.stem < self.year)
+            prior = older[-1] if older else None
+        self.prior, self.prior_name = None, None
+        if prior:
+            w, _ = load_taste(prior)
+            self.prior = w / (np.linalg.norm(w) + 1e-9)
+            self.prior_name = Path(prior).stem
         self.lock = threading.Lock()
         self.thumb_cache = {}
         self.picks_path = out / "picks.json"
@@ -85,8 +102,9 @@ class App:
         """'Probably skip': learn from the days already reviewed (your picks vs. the candidates
         you passed over) and move the least likely share of each later day's candidates out
         of the Candidates tab. Reviewed days = every day up to the latest day with a pick.
-        With --prior (last year's taste.npy) it works from the first day, and switches to this
-        year's picks once there are OWN_MIN of them. This year's taste is saved to taste.npy."""
+        With a prior (last year's taste) it works from the first day, and switches to this
+        year's picks once there are OWN_MIN of them. This year's taste is saved to taste.npy
+        and tastes/<year>.npz."""
         if pct is not None:
             self.skip_pct = max(0.0, min(90.0, float(pct)))
         self.skip = set()
@@ -106,10 +124,15 @@ class App:
             X = self.emb[[r["id"] for r in train]]
             own = X[y].mean(axis=0) - X[~y].mean(axis=0)  # direction from "skipped" toward "picked"
             np.save(self.out / TASTE, own.astype(np.float32))
+            keep = TASTES / f"{self.year}.npz"  # a copy with the code, found next year without a path
+            # second-round unticking shouldn't replace the taste learned from the fuller pick set
+            if self.year and (not keep.exists() or load_taste(keep)[1] <= y.sum()):
+                TASTES.mkdir(exist_ok=True)
+                np.savez(keep, w=own.astype(np.float32), n=int(y.sum()))
         if own is not None and (self.prior is None or y.sum() >= OWN_MIN):
             w, src = own, f"learned from {int(y.sum())} picks"
         elif self.prior is not None:
-            w, src = self.prior, f"using last year's taste until you have {OWN_MIN} picks"
+            w, src = self.prior, f"using the {self.prior_name} taste until you have {OWN_MIN} picks"
         else:
             info["msg"] = ("Ranking starts after at least 5 picks (and 5 skipped candidates)." if days
                            else "Ranking starts once you've picked photos on a few days.")
@@ -496,15 +519,19 @@ def main():
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--skip-pct", type=float, default=15,
                     help="share of each unreviewed day's candidates to move to 'probably skip'")
-    ap.add_argument("--prior", help=f"last year's {TASTE} (in last year's output folder): rank "
-                                    f"from the first day instead of waiting for picks")
+    ap.add_argument("--prior", default="auto",
+                    help="a taste file to rank with from the first day; default: the newest "
+                         "earlier year in tastes/")
+    ap.add_argument("--no-prior", action="store_true", help="wait for this year's picks instead")
     ap.add_argument("--no-browser", action="store_true", help="don't open the browser automatically")
     args = ap.parse_args()
 
     out = Path(args.out).resolve()
     if not (out / "results.csv").is_file():
         sys.exit(f"No results.csv in {out}. Run cull.py with --out pointing there first.")
-    if args.prior and not Path(args.prior).is_file():
+    if args.no_prior:
+        args.prior = None
+    if args.prior not in (None, "auto") and not Path(args.prior).is_file():
         sys.exit(f"--prior file not found: {args.prior}")
     Handler.app = App(out, args.skip_pct, args.prior)
 
