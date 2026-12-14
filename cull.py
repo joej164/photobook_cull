@@ -3,19 +3,24 @@
 Pre-sort iPhone photos for a family photobook.
 
 Reads photos from a source folder, scores them with the CLIP image model
-(open_clip ViT-B-32, CPU), and COPIES them into:
+(open_clip ViT-B-32, CPU), and sorts them into these groups (recorded in
+results.csv and report.html; with --copy the photos are also copied into
+these folders):
 
     <out>/Candidates/1_people      photos of people (the main focus)
     <out>/Candidates/2_places      scenery / landscapes / landmarks
     <out>/Candidates/3_other       pets, food, decorations, other keepers
     <out>/Excluded/screenshots     screenshots, saved images
     <out>/Excluded/receipts_tickets
-    <out>/Excluded/products        grocery/store product shots
+    <out>/Excluded/products        grocery/store product shots, object close-ups
     <out>/Excluded/documents_screens
     <out>/Excluded/blurry_dark
     <out>/Excluded/duplicates      extra burst frames / near-duplicates
 
-plus <out>/report.html (thumbnails, for review) and <out>/results.csv.
+plus <out>/report.html (thumbnails, for review), <out>/results.csv and
+<out>/embeddings.npy (each photo's CLIP embedding, in results.csv order).
+Without --copy, nothing but thumbnails is written: the report and pick.py open the
+original photos directly, and pick.py copies only the photos you pick.
 
 The source folder is only ever read. Nothing in it is moved, renamed,
 modified or deleted.
@@ -104,7 +109,7 @@ FOLDER_ORDER = [
     "Excluded/documents_screens", "Excluded/blurry_dark", "Excluded/duplicates",
     "Excluded/no_date",
 ]
-OUTPUT_NAMES = ["Candidates", "Excluded", "_thumbs", "report.html", "results.csv"]
+OUTPUT_NAMES = ["Candidates", "Excluded", "_thumbs", "report.html", "results.csv", "embeddings.npy"]
 
 
 def log(msg):
@@ -289,6 +294,8 @@ def classify(it, args):
     if junk_p >= args.junk_min:
         return CLASSES[top_junk][0], f"{top_junk} (junk {junk_p:.0%})"
     best = max(KEEP_CLASSES, key=p.get)
+    if best == "things" and p["things"] >= args.things_max:  # close-up of an object, never picked in 2026
+        return "Excluded/products", f"object photo (things {p['things']:.0%})"
     if it["dt"] is None:  # possible keeper, but its date can't be confirmed
         return "Excluded/no_date", f"no date taken (would be {best} {p[best]:.0%})"
     return CLASSES[best][0], f"{best} {p[best]:.0%}"
@@ -354,6 +361,14 @@ def write_csv(items, out):
                        + [str(it["path"]), it["error"]])
 
 
+def write_embeddings(items, out):
+    """CLIP image embeddings, one row per results.csv row (zeros if unreadable).
+    Lets pick.py rank photos by likeness to your picks without re-running the model."""
+    dim = next((len(it["emb"]) for it in items if "emb" in it), 512)
+    arr = np.stack([it["emb"] if "emb" in it else np.zeros(dim, np.float32) for it in items])
+    np.save(out / "embeddings.npy", arr.astype(np.float16))
+
+
 def write_report(items, out, info):
     by = {f: [] for f in FOLDER_ORDER}
     for it in items:
@@ -362,7 +377,8 @@ def write_report(items, out, info):
     rows = "".join(f"<tr><td><a href='#{e(f)}'>{e(f)}</a></td><td>{len(v)}</td></tr>"
                    for f, v in by.items())
     def card(it, label=""):
-        rel = it["copied_to"].relative_to(out).as_posix()
+        rel = (it["copied_to"].relative_to(out).as_posix() if it.get("copied_to")
+               else it["path"].as_uri())  # no --copy: open the original (read-only)
         img = (f"<img loading='lazy' src='_thumbs/{e(it['thumb'])}'>" if it.get("thumb")
                else "<div class='noimg'>no preview</div>")
         tag = f"<span class='tag'>{e(label)}</span><br>" if label else ""
@@ -412,9 +428,16 @@ def main():
     ap.add_argument("--year", type=int, help="only photos taken in this year")
     ap.add_argument("--sample", type=int, help="only process N photos (runs of consecutive shots)")
     ap.add_argument("--seed", type=int, default=1, help="random seed for --sample")
+    ap.add_argument("--first", type=int,
+                    help="only process the first N photos in date order (a realistic test chunk)")
+    ap.add_argument("--copy", action="store_true",
+                    help="also copy every photo into the category folders (needs as much free "
+                         "space as the photos; not needed for pick.py)")
     ap.add_argument("--clean", action="store_true",
                     help="remove previous results (Candidates, Excluded, report) from --out first")
-    ap.add_argument("--blur", type=float, default=40, help="sharpness below this = blurry")
+    ap.add_argument("--blur", type=float, default=100, help="sharpness below this = blurry")
+    ap.add_argument("--things-max", type=float, default=0.95,
+                    help="'things' probability at or above this = object photo, excluded as product")
     ap.add_argument("--dark", type=float, default=22, help="mean brightness below this = too dark")
     ap.add_argument("--people-keep", type=float, default=0.30,
                     help="people probability at or above this = people candidate")
@@ -464,6 +487,9 @@ def main():
         # Undated photos are kept in the run so they can be reviewed in Excluded/no_date.
         items = [it for it in items if it["dt"] is None or it["dt"].year == args.year]
         log(f"  {len(items) - n_nodate} photos from {args.year}, plus {n_nodate} with no date")
+    if args.first:
+        items = items[:args.first]
+        log(f"  first {len(items)} photos by date")
     if args.sample:
         items = pick_sample(items, args.sample, args.seed)
         log(f"  sampling {len(items)} photos")
@@ -477,13 +503,19 @@ def main():
     n_dup = dedupe(items, args)
     log(f"  {n_dup} burst/duplicate frames set aside")
 
-    log(f"Copying to {out} ...")
-    copy_out(items, out)
+    if args.copy:
+        log(f"Copying to {out} ...")
+        copy_out(items, out)
     write_csv(items, out)
+    write_embeddings(items, out)
     info = {
         "Source": source, "Run": f"{dt.datetime.now():%Y-%m-%d %H:%M}",
-        "Year": args.year or "all", "Sample": args.sample or "no (full run)",
+        "Year": args.year or "all",
+        "Sample": (f"first {args.first} by date" if args.first else "") +
+                  (f"{', ' if args.first else ''}{args.sample} sampled" if args.sample else "") or
+                  "no (full run)",
         "Photos processed": len(items), "Videos skipped": len(videos),
+        "Copied into folders": "yes" if args.copy else "no (links open the originals)",
         "Thresholds": f"blur<{args.blur:g}, dark<{args.dark:g}, people>={args.people_keep:g}, "
                       f"junk>={args.junk_min:g}",
         "Time": f"{(time.time() - t_start) / 60:.1f} min",

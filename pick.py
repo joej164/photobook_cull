@@ -25,6 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
+import numpy as np
 from PIL import Image, ImageOps
 
 try:
@@ -35,6 +36,9 @@ except ImportError:
     pass
 
 SELECTED = "Selected for Photobook"
+TASTE = "taste.npy"  # what your picks look like; give last year's to --prior
+OWN_MIN = 20  # with a prior, switch to this year's own picks once there are this many
+# (tested on 2026: last year's taste alone loses ~4 picks at 15%; ~40 own picks do better)
 TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
 
 
@@ -51,8 +55,12 @@ def load_rows(out):
 
 
 class App:
-    def __init__(self, out):
+    def __init__(self, out, skip_pct=15, prior=None):
         self.out = out
+        self.prior = None
+        if prior:
+            w = np.load(prior).astype(np.float32).ravel()
+            self.prior = w / (np.linalg.norm(w) + 1e-9)
         self.rows = load_rows(out)
         self.lock = threading.Lock()
         self.thumb_cache = {}
@@ -60,6 +68,66 @@ class App:
         self.picks = set()
         if self.picks_path.exists():
             self.picks = set(json.loads(self.picks_path.read_text(encoding="utf-8"))["picked"])
+        self.emb = None
+        ep = out / "embeddings.npy"
+        if ep.is_file():
+            e = np.load(ep).astype(np.float32)
+            if len(e) == len(self.rows):
+                self.emb = e / (np.linalg.norm(e, axis=1, keepdims=True) + 1e-9)
+        if self.prior is not None and self.emb is not None and len(self.prior) != self.emb.shape[1]:
+            print(f"Ignoring --prior: it has {len(self.prior)} values, this run's embeddings "
+                  f"have {self.emb.shape[1]} (different AI model).")
+            self.prior = None
+        self.skip_pct = skip_pct
+        self.rerank()
+
+    def rerank(self, pct=None):
+        """'Probably skip': learn from the days already reviewed (your picks vs. the candidates
+        you passed over) and move the least likely share of each later day's candidates out
+        of the Candidates tab. Reviewed days = every day up to the latest day with a pick.
+        With --prior (last year's taste.npy) it works from the first day, and switches to this
+        year's picks once there are OWN_MIN of them. This year's taste is saved to taste.npy."""
+        if pct is not None:
+            self.skip_pct = max(0.0, min(90.0, float(pct)))
+        self.skip = set()
+        info = {"on": False, "pct": self.skip_pct, "n": 0}
+        self.rank_info = info
+        if self.emb is None:
+            info["msg"] = "Ranking off: no embeddings.npy (re-run cull.py to create it)."
+            return info
+        cand = [r for r in self.rows if r["folder"].startswith("Candidates")]
+        days = [r["date"][:10] for r in self.rows if r["key"] in self.picks and r["date"] != "no date"]
+        last = max(days) if days else ""
+        train = [r for r in cand if r["date"][:10] <= last]
+        train += [r for r in self.rows if r["key"] in self.picks and not r["folder"].startswith("Candidates")]
+        y = np.array([r["key"] in self.picks for r in train], dtype=bool)
+        own = None
+        if y.sum() >= 5 and (~y).sum() >= 5:
+            X = self.emb[[r["id"] for r in train]]
+            own = X[y].mean(axis=0) - X[~y].mean(axis=0)  # direction from "skipped" toward "picked"
+            np.save(self.out / TASTE, own.astype(np.float32))
+        if own is not None and (self.prior is None or y.sum() >= OWN_MIN):
+            w, src = own, f"learned from {int(y.sum())} picks"
+        elif self.prior is not None:
+            w, src = self.prior, f"using last year's taste until you have {OWN_MIN} picks"
+        else:
+            info["msg"] = ("Ranking starts after at least 5 picks (and 5 skipped candidates)." if days
+                           else "Ranking starts once you've picked photos on a few days.")
+            return info
+        by_day = {}
+        for r in cand:
+            d = r["date"][:10]
+            if r["date"] != "no date" and d > last and r["key"] not in self.picks:
+                by_day.setdefault(d, []).append(r)
+        for rs in by_day.values():
+            n = int(len(rs) * self.skip_pct / 100)  # small days (under ~7 photos at 15%) keep all
+            rs.sort(key=lambda r: float(self.emb[r["id"]] @ w))
+            self.skip.update(r["id"] for r in rs[:n])
+        after = f"of each day after {last}" if last else "of each day"
+        info.update(on=True, n=len(self.skip), last=last, picks=int(y.sum()),
+                    msg=f"{len(self.skip)} photos moved to 'probably skip' (lowest {self.skip_pct:g}% "
+                        f"{after}, {src}).")
+        return info
 
     def set_pick(self, key, on):
         with self.lock:
@@ -119,8 +187,9 @@ class App:
 
     def page(self):
         data = {
-            "rows": [{k: r[k] for k in ("id", "key", "file", "folder", "reason", "date")}
-                     for r in self.rows],
+            "rows": [dict({k: r[k] for k in ("id", "key", "file", "folder", "reason", "date")},
+                          skip=r["id"] in self.skip) for r in self.rows],
+            "rank": self.rank_info,
             "picked": sorted(self.picks),
             "dest": str(self.out / SELECTED),
         }
@@ -172,6 +241,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send('{"ok":false}', "application/json", 400)
                 self.app.set_pick(body["key"], bool(body.get("on")))
                 return self.send('{"ok":true}', "application/json")
+            if path == "/rerank":
+                with self.app.lock:
+                    info = self.app.rerank(body.get("pct"))
+                return self.send(json.dumps(info), "application/json")
             if path == "/copy":
                 return self.send(json.dumps(self.app.copy_picks()), "application/json")
         except Exception as e:
@@ -223,6 +296,9 @@ body.only .card:not(.on){display:none}
   <span id="count"></span>
   <label><input type="checkbox" id="only"> show only picked</label>
   <button id="copy">Copy picks to final folder</button>
+  <div class="row" id="rank"><span id="rankmsg"></span>
+    <label>hide lowest <input type="number" id="pct" min="0" max="90" step="5" style="width:48px">%</label>
+    <button id="rerank">Re-rank from my picks</button></div>
   <div class="row" id="groups"></div>
   <div class="row" id="months"></div>
   <div class="row" id="msg"></div>
@@ -238,21 +314,24 @@ body.only .card:not(.on){display:none}
 const D = /*DATA*/null;
 const picked = new Set(D.picked);
 const CATS = {'Candidates/1_people': 'People', 'Candidates/2_places': 'Places', 'Candidates/3_other': 'Other'};
+const SKIP = 'Learned/probably_skip';
 const GROUPS = {  // "not selected" groups, likeliest misses first
+  [SKIP]: 'probably skip',
   'Excluded/no_date': 'no date', 'Excluded/duplicates': 'burst / duplicate',
   'Excluded/blurry_dark': 'blurry / dark', 'Excluded/screenshots': 'screenshot',
   'Excluded/receipts_tickets': 'receipt / ticket', 'Excluded/products': 'product',
   'Excluded/documents_screens': 'document / screen'};
-const LIKELY = ['Excluded/no_date', 'Excluded/duplicates', 'Excluded/blurry_dark'];
+const LIKELY = [SKIP, 'Excluded/no_date', 'Excluded/duplicates', 'Excluded/blurry_dark'];
 const NODATE = 'no date';
 
 D.rows.forEach(r => {
-  r.cand = r.folder.startsWith('Candidates');
+  r.cand = r.folder.startsWith('Candidates') && !r.skip;
+  r.group = r.skip ? SKIP : r.folder;  // 'probably skip' photos move to the Not selected tab
   r.label = CATS[r.folder] || GROUPS[r.folder] || r.folder;
   r.day = r.date === NODATE ? NODATE : r.date.slice(0, 10);
   r.time = r.date === NODATE ? '' : r.date.slice(11, 16);
   const m = r.reason.match(/^similar to (\S+?)(\.\w+)? /);
-  r.short = m ? 'burst of ' + m[1] : r.label;
+  r.short = r.skip ? 'probably skip · ' + r.label : m ? 'burst of ' + m[1] : r.label;
 });
 const ROWS = [...D.rows].sort((a, b) =>
   (a.day === NODATE) - (b.day === NODATE) || (a.date < b.date ? -1 : a.date > b.date ? 1 : 0) ||
@@ -265,12 +344,12 @@ const dayName = d => d === NODATE ? 'No date taken' :
 const monthName = d => new Date(+d.slice(0, 4), +d.slice(5, 7) - 1, 1)
   .toLocaleDateString('en-US', {month: 'short', year: 'numeric'});
 
-let tab = 'cand';
+let tab = sessionStorage.getItem('tab') || 'cand';
 const hidden = new Set();      // "not selected" groups switched off
 const scrollPos = {cand: 0, rest: 0};
 
 function shown() {
-  return ROWS.filter(r => r.cand === (tab === 'cand') && !(tab === 'rest' && hidden.has(r.folder)) &&
+  return ROWS.filter(r => r.cand === (tab === 'cand') && !(tab === 'rest' && hidden.has(r.group)) &&
                           (!$('only').checked || picked.has(r.key)));
 }
 
@@ -300,7 +379,7 @@ function render() {
   $('months').innerHTML = months.length > 1 ? 'Jump to: ' + months.map(([m, d]) =>
     `<a href="#d-${esc(d)}">${m === NODATE ? 'No date' : esc(monthName(d))}</a>`).join('') : '';
   if (tab === 'rest') {
-    const n = f => ROWS.filter(r => r.folder === f).length;
+    const n = f => ROWS.filter(r => r.group === f).length;
     $('groups').innerHTML = 'Show: ' + Object.keys(GROUPS).filter(n).map(f =>
       `<label><input type="checkbox" data-g="${esc(f)}"${hidden.has(f) ? '' : ' checked'}> ${esc(GROUPS[f])} (${n(f)})</label>`
     ).join('') + ' <button id="likely">Likely misses only</button> <button id="all">All</button>';
@@ -380,6 +459,19 @@ document.addEventListener('keydown', e => {
   else if (e.key === ' ') { e.preventDefault(); setPick(lbId, !picked.has(D.rows[lbId].key)); }
 });
 
+// ---- 'probably skip' ranking
+$('rankmsg').textContent = D.rank.msg;
+$('pct').value = D.rank.pct;
+$('rerank').onclick = async () => {
+  $('rankmsg').textContent = 'Re-ranking...';
+  try {
+    const r = await fetch('/rerank', {method: 'POST', body: JSON.stringify({pct: +$('pct').value})});
+    if (!r.ok) throw 0;
+    sessionStorage.setItem('tab', tab);
+    location.reload();
+  } catch (err) { $('rankmsg').textContent = 'Re-rank failed. Is pick.py still running?'; }
+};
+
 // ---- copy to final folder
 $('copy').onclick = async () => {
   if (!picked.size) return alert('Nothing picked yet.');
@@ -402,13 +494,19 @@ def main():
     ap = argparse.ArgumentParser(description="Pick photobook photos from a cull.py output folder.")
     ap.add_argument("out", help="the --out folder of a cull.py run (has results.csv)")
     ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--skip-pct", type=float, default=15,
+                    help="share of each unreviewed day's candidates to move to 'probably skip'")
+    ap.add_argument("--prior", help=f"last year's {TASTE} (in last year's output folder): rank "
+                                    f"from the first day instead of waiting for picks")
     ap.add_argument("--no-browser", action="store_true", help="don't open the browser automatically")
     args = ap.parse_args()
 
     out = Path(args.out).resolve()
     if not (out / "results.csv").is_file():
         sys.exit(f"No results.csv in {out}. Run cull.py with --out pointing there first.")
-    Handler.app = App(out)
+    if args.prior and not Path(args.prior).is_file():
+        sys.exit(f"--prior file not found: {args.prior}")
+    Handler.app = App(out, args.skip_pct, args.prior)
 
     for port in range(args.port, args.port + 20):
         try:
@@ -420,6 +518,7 @@ def main():
         sys.exit("No free port found.")
     url = f"http://127.0.0.1:{port}/"
     print(f"{len(Handler.app.rows)} photos, {len(Handler.app.picks)} already picked.")
+    print(Handler.app.rank_info["msg"])
     print(f"Picker open at {url}  (keep this window open; Ctrl+C to stop)", flush=True)
     if not args.no_browser:
         webbrowser.open(url)
